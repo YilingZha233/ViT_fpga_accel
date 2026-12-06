@@ -13,7 +13,8 @@ print('Completed: {}; selected: {}; >=100 selected: {}'.format(len(all_rows),len
 if not rows:p.exit(1,'No selected samples; use --include-first for a snapshot.\n')
 print('{:26s} {:>10s} {:>10s} {:>10s}'.format('Metric (ms)','mean','median','p95'))
 for key in ['decode_ms','preprocess_ms','infer_ms','pack_ms','ipc_overhead_ms','request_ms','received_to_result_ms','publish_ms']:
-    values=sorted(float(r[key]) for r in rows)
+    values=sorted(float(r[key]) for r in rows if r[key])
+    if not values:continue
     if not all(math.isfinite(v) and v>=0 for v in values):p.error('Invalid timing: '+key)
     print('{:26s} {:10.2f} {:10.2f} {:10.2f}'.format(key,statistics.mean(values),statistics.median(values),values[math.ceil(.95*len(values))-1]))
 if len(rows)>1:
@@ -21,4 +22,5 @@ if len(rows)>1:
     if duration>0:print('Completion-event rate across {:.2f}s: {:.4f} classifications/s'.format(duration,(len(rows)-1)/duration))
 print('Modes: {}'.format(', '.join(sorted({r['mode'] for r in rows}))))
 for key in ('runner_peak_kib','app_peak_kib'):
-    print('{}: {:.2f} MiB'.format(key,max(int(r[key]) for r in rows)/1024.0))
+    values=[int(r[key]) for r in rows if r[key]]
+    if values:print('{}: {:.2f} MiB'.format(key,max(values)/1024.0))

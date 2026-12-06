@@ -1,0 +1,89 @@
+--- a/mnn/app/tinyvit_run.cpp
++++ b/mnn/app/tinyvit_run.cpp
+@@ -27,6 +27,7 @@
+ #include <string>
+ #include <vector>
+ #include <set>
++#include "camera_stream.hpp"
+ 
+ namespace {
+ struct Options {
+@@ -44,11 +45,12 @@
+     bool park_workers=false;
+     bool list_ops=false,profile=false,fpga_linear=false,fpga_linear_int8=false;
+     int width=0,height=0,threads=2,runs=1,warmup=0,resize_short=0,topk=5;
++    bool camera_stream=false;
+     bool zeros=false,mean_set=false,std_set=false,require_fpga=false;
+     std::array<float,3> mean{0,0,0},stddev{1,1,1};
+ };
+ const char* usage=R"(Usage: tinyvit_run --model tiny-vit.mnn --height H --width W
+-    (--image image.jpg --mean R,G,B --std R,G,B | --input-f32 input.f32 | --zeros)
++    (--image image.jpg --mean R,G,B --std R,G,B | --input-f32 input.f32 | --zeros | --camera-stream)
+     [--resize-short N] [--threads N] [--runs N] [--warmup N]
+     [--output-dir DIR] [--dump-input input.f32] [--topk N] [--require-fpga]
+     [--list-ops] [--fpga-op EXACT_RUNTIME_NAME] [--profile] [--profile-ops FILE.json]
+@@ -105,6 +107,7 @@
+     for(int i=1;i<argc;++i) {
+         const std::string key=argv[i];
+         if(key=="--help" || key=="-h") {std::cout<<usage; std::exit(0);}
++        if(key=="--camera-stream") {o.camera_stream=true; continue;}
+         if(key=="--zeros") {o.zeros=true; continue;}
+         if(key=="--require-fpga") {o.require_fpga=true; continue;}
+         if(key=="--list-ops") {o.list_ops=true; continue;}
+@@ -161,8 +164,13 @@
+     if(o.park_workers && (!o.native_int8 || o.native_verify || o.native_plan))
+         throw std::runtime_error("Worker parking requires ordinary native FPGA execution");
+     if(o.gelu_neon && o.gelu_polynomial)throw std::runtime_error("Choose one GELU approximation");
+-    if(int(o.zeros)+int(!o.image.empty())+int(!o.raw.empty())!=1)
+-        throw std::runtime_error("Choose exactly one of --image, --input-f32, or --zeros");
++    if(int(o.zeros)+int(!o.image.empty())+int(!o.raw.empty())+int(o.camera_stream)!=1)
++        throw std::runtime_error("Choose exactly one of --image, --input-f32, --zeros, or --camera-stream");
++    if(o.camera_stream && (o.width!=224 || o.height!=224 || o.warmup || o.runs!=1 ||
++        o.native_plan || o.native_verify || o.verify_projections || o.verify_attention || o.verify_gelu ||
++        o.fpga_linear || o.fpga_linear_int8 || !o.fpga_op.empty() || o.list_ops ||
++        !o.profile_ops.empty() || !o.output.empty() || !o.dump.empty() || o.require_fpga!=o.native_int8))
++        throw std::runtime_error("Camera mode requires 224x224 and per-frame inference options");
+     if(!o.image.empty() && (!o.mean_set || !o.std_set))
+         throw std::runtime_error("Image input requires explicit --mean and --std");
+     if(o.image.empty() && (o.mean_set || o.std_set || o.resize_short))
+@@ -197,6 +205,7 @@
+ int main(int argc,char** argv) {
+     try {
+         const auto o=parse(argc,argv);
++        auto protocol=o.camera_stream ? camera_output() : ProtocolPipe{};
+         using Clock=std::chrono::steady_clock;
+         const auto process_start=Clock::now();
+         auto elapsed=[](Clock::time_point start) {return std::chrono::duration<double,std::milli>(Clock::now()-start).count();};
+@@ -348,6 +357,22 @@
+             mnn_fpga_select_operation(false);
+             if(rc!=MNN::NO_ERROR) throw std::runtime_error("MNN runSession failed, code "+std::to_string(int(rc)));
+         };
++        if(o.camera_stream) {
++            const auto& outputs=net->getSessionOutputAll(session);
++            if(outputs.size()!=1) throw std::runtime_error("Camera mode expects one classifier output");
++            auto run_frame=[&] {
++                linear_replacements=0;
++                if(attention) attention->reset();
++                if(gelu) gelu->reset();
++                run();
++                if(linear_replacements!=native_count ||
++                   (attention && !attention->valid(1)) || (gelu && !gelu->valid(1)))
++                    throw std::runtime_error("Incomplete v37 camera forward");
++            };
++            serve_camera(protocol.get(), *input, host, *outputs.begin()->second, run_frame,
++                         elapsed(process_start), native_count, o.profile, projections.get());
++            return 0;
++        }
+         // This graph may reuse the input allocation for intermediate values.
+         // Restore the host image before each subsequent invocation, outside
+         // the inference timer, just as a caller supplying a new image must.
+--- a/mnn/app/native_projection.hpp
++++ b/mnn/app/native_projection.hpp
+@@ -12,6 +12,7 @@
+     void after(const std::string& name,const std::vector<MNN::Tensor*>& outputs);
+     void reset();
+     bool valid(size_t runs) const;
++    size_t size() const { return projections_.size(); }
+     std::string json() const;
+ private:
+     struct Projection {

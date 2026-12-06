@@ -9,11 +9,13 @@ import hashlib
 import io
 import json
 import os
+import re
 import resource
 import select
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 from collections import deque
@@ -127,16 +129,25 @@ class Process:
             stream.close()
 
 
+V37_MODES = ('hybrid-v37', 'hybrid-v37-stream')
+
+
+def configure_v37_dma(env):
+    for setting in ('STREAM_STAGE', 'DIRECT_A', 'DIRECT_C'):
+        env['MNN_MATMUL_SOC_' + setting] = '0'
+
+
 class Backend:
     def __init__(self, args):
         self.timeout = args.timeout
-        codesign = args.mode == 'hybrid-codesign'
-        self.hybrid = args.mode in ('hybrid','hybrid-unfused','hybrid-codesign')
-        self.fused = args.mode in ('hybrid','hybrid-codesign')
+        v37 = args.mode == 'hybrid-v37-stream'
+        codesign = args.mode == 'hybrid-codesign' or v37
+        self.hybrid = args.mode in ('hybrid','hybrid-unfused') or codesign
+        self.fused = args.mode == 'hybrid' or codesign
         self.expected_counts = (0, 0, 0)
         if self.hybrid:
             if codesign:
-                self.expected_counts = (400, 39, 4)
+                self.expected_counts = (454, 40, 8) if v37 else (400, 39, 4)
             elif getattr(args, 'candidate', '21m') == '5m':
                 self.expected_counts = (437, 30, 4) if self.fused else (434, 30, 0)
             else:
@@ -153,6 +164,8 @@ class Backend:
             cmd.extend(['--native-projections', args.projection_ranges, '--fused-attention', '--gelu-neon'])
             for setting in ('REUSE_A', 'LIVE_ROWS', 'DMA_POLL_BATCH', 'DMA_CHAIN', 'PIPELINE_C', 'FAST_POLL'):
                 env['MNN_MATMUL_SOC_' + setting] = '1'
+        if v37:
+            configure_v37_dma(env)
         if args.profile:
             cmd.append('--profile')
         self.process = Process(cmd, env)
@@ -180,7 +193,8 @@ class Backend:
         native = meta.get('native', {})
         counts = (meta['jobs'], meta['layers'], native.get('fused_pairs', 0))
         if meta['id'] != frame_id or counts != self.expected_counts:
-            raise RuntimeError('Frame ID or measured NI82 counters differ from the selected mode')
+            raise RuntimeError('Expected frame {} and FPGA counts {}, got frame {} and counts {}'.format(
+                frame_id, self.expected_counts, meta['id'], counts))
         if self.hybrid and (native['pending'] != -1 or (self.fused and not native['skipped_runtime_operations'])):
             raise RuntimeError('Incomplete resident MLP execution')
         times = [meta[k] for k in ('pack_ms','infer_ms','service_ms')]
@@ -193,6 +207,64 @@ class Backend:
 
     def close(self):
         self.process.close()
+
+
+class V37Backend:
+    def __init__(self, args):
+        self.timeout = args.timeout
+        self.load_ms = None
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(('MNN_MATMUL_SOC_', 'MNN_FPGA_', 'MNN_INT8_TRACE'))}
+        for setting in ('DEVMEM', 'DMA', 'FAST_POLL', 'DMA_POLL_BATCH',
+                        'REUSE_A', 'LIVE_ROWS', 'DMA_CHAIN', 'PIPELINE_C'):
+            self.env['MNN_MATMUL_SOC_' + setting] = '1'
+        configure_v37_dma(self.env)
+        self.command = [args.runner, '--model', args.model, '--width', '224',
+                        '--height', '224', '--threads', str(args.threads),
+                        '--fpga-native-int8', '--fpga-native-pairs', '--require-fpga',
+                        '--native-projections', args.projection_ranges, '--fused-attention', '--gelu-neon']
+        if args.profile:
+            self.command.append('--profile')
+
+    def predict(self, frame_id, raw):
+        if len(raw) != 602112:
+            raise ValueError('Invalid tensor length')
+        start = time.monotonic()
+        with tempfile.TemporaryDirectory(prefix='tinyvit-v37-') as directory:
+            folder = Path(directory)
+            tensor = folder/'input.f32'
+            tensor.write_bytes(raw)
+            proc = subprocess.run(self.command + ['--input-f32', str(tensor), '--output-dir', directory],
+                                  env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  timeout=self.timeout, universal_newlines=True)
+            if proc.returncode:
+                raise RuntimeError('v37 runner exited {}: {}'.format(proc.returncode, proc.stderr.strip()))
+            records = dict(line.split(' ', 1) for line in proc.stdout.splitlines()
+                           if line.startswith(('NATIVE_JSON ', 'PROJECTION_JSON ', 'PROFILE_JSON ')))
+            jobs = re.search(r'^FPGA submissions: (\d+)$', proc.stdout, re.MULTILINE)
+            native_ops = re.search(r'^Native replacements: (\d+)$', proc.stdout, re.MULTILINE)
+            timing = re.search(r'^Mean inference: ([0-9.eE+-]+) ms', proc.stdout, re.MULTILINE)
+            if not all((jobs, native_ops, timing, 'NATIVE_JSON' in records, 'PROJECTION_JSON' in records)):
+                raise RuntimeError('Missing v37 inference timing or FPGA counters')
+            native = json.loads(records['NATIVE_JSON'])
+            projections = json.loads(records['PROJECTION_JSON'])['operations']
+            layers = int(native_ops.group(1)) + sum(op['calls'] for op in projections)
+            if (int(jobs.group(1)), layers, native['fused_pairs']) != (454, 40, 8) or native['pending'] != -1:
+                raise RuntimeError('Unexpected v37 FPGA counters or incomplete resident execution')
+            y = np.frombuffer((folder/'output_0.f32').read_bytes(), dtype='<f4')
+            infer = float(timing.group(1))
+            if len(y) != 1000 or not np.isfinite(y).all() or not np.isfinite(infer) or infer < 0:
+                raise RuntimeError('Invalid v37 logits or inference timing')
+        meta = dict(jobs=454, layers=layers, native=native, infer_ms=infer, pack_ms=None,
+                    runner_peak_kib=None, service_ms=(time.monotonic()-start)*1000)
+        if 'PROFILE_JSON' in records:
+            profile = json.loads(records['PROFILE_JSON'])
+            self.load_ms = profile['model_load_ms']
+            meta.update(pack_ms=profile['input_copy_ms'], offload=profile['offload'])
+        return y, meta
+
+    def close(self):
+        pass
 
 
 class JPEGStream:
@@ -300,7 +372,7 @@ class Demo:
     def classify(self):
         backend, log = None, None
         try:
-            backend = Backend(self.args)
+            backend = V37Backend(self.args) if self.args.mode == 'hybrid-v37' else Backend(self.args)
             if self.args.timings:
                 log = open(self.args.timings,'x',newline='')
                 writer = csv.DictWriter(log,fieldnames=FIELDS)
@@ -480,10 +552,11 @@ def verify_model(a,folder):
     if candidate == '5m' and a.model:
         upstream_key = 'teammate_fp32_sha256' if a.mode == 'cpu-fp32' else 'teammate_mixed_sha256'
         expected.add(manifest[upstream_key])
-    if a.mode == 'hybrid-codesign':
+    if a.mode == 'hybrid-codesign' or a.mode in V37_MODES:
         expected = {manifest['teammate_mixed_sha256']}
-        if hashlib.sha256(Path(a.projection_ranges).read_bytes()).hexdigest() != manifest['projection_ranges_sha256']:
-            raise ValueError('Projection ranges SHA256 differs from the qualified projection-nine.tsv')
+        key = 'v37_projection_ranges_sha256' if a.mode in V37_MODES else 'projection_ranges_sha256'
+        if hashlib.sha256(Path(a.projection_ranges).read_bytes()).hexdigest() != manifest[key]:
+            raise ValueError('Projection ranges SHA256 differs from the qualified ' + a.mode + ' TSV')
     if not a.model:
         a.model = str(folder/'models'/filename)
     digest = hashlib.sha256()
@@ -506,8 +579,8 @@ def main():
     p.add_argument('--candidate', choices=['21m','5m'], default='21m')
     p.add_argument('--model')
     p.add_argument('--transform',choices=['mnn-224','camera-crop'],default='camera-crop')
-    p.add_argument('--mode', choices=['cpu-fp32','cpu-mixed','hybrid-unfused','hybrid','hybrid-codesign'],default='cpu-fp32')
-    p.add_argument('--projection-ranges', help='Upstream projection-nine.tsv for hybrid-codesign')
+    p.add_argument('--mode', choices=('cpu-fp32','cpu-mixed','hybrid-unfused','hybrid','hybrid-codesign') + V37_MODES,default='cpu-fp32')
+    p.add_argument('--projection-ranges', help='Qualified projections TSV for co-design or v37')
     p.add_argument('--labels',default=str(folder/'imagenet_labels.txt'))
     p.add_argument('--profile',action='store_true',help='Enable detailed MNN/FPGA phase timers')
     p.add_argument('--threads',type=int,choices=[1,2],default=2)
@@ -522,14 +595,29 @@ def main():
     a=p.parse_args()
     if a.verify_fixtures:
         raise SystemExit(0 if verify_fixtures(a.verify_fixtures) else 1)
+    if a.mode in V37_MODES:
+        bundle = folder/'tinyvit-codesign-90mhz-v37'
+        if not a.runner:
+            a.runner = str(folder/'bin'/'tinyvit_stream_v37' if a.mode == 'hybrid-v37-stream' else bundle/'tinyvit_run')
+        if not a.model:
+            a.model = str(bundle/'tiny-vit-mixed-w8a8-accuracy.mnn')
+        if not a.projection_ranges:
+            a.projection_ranges = str(bundle/'resident-stage12-downsample.tsv')
     if not a.runner:
         executable = 'tinyvit_stream_codesign' if a.mode == 'hybrid-codesign' else 'tinyvit_stream'
         a.runner = str(folder/'bin'/executable)
     if a.mode == 'hybrid-codesign':
-        if a.candidate != '5m' or not a.model or not a.projection_ranges:
-            p.error('hybrid-codesign requires --candidate 5m, --model, and --projection-ranges')
+        if a.candidate != '5m':
+            p.error('hybrid-codesign requires --candidate 5m')
+        if not a.model:
+            a.model = str(folder/'models'/'tiny-vit-mixed-w8a8-accuracy.mnn')
+        if not a.projection_ranges:
+            a.projection_ranges = str(folder/'models'/'projection-nine.tsv')
+    elif a.mode in V37_MODES:
+        if a.candidate != '5m':
+            p.error(a.mode + ' requires --candidate 5m')
     elif a.projection_ranges:
-        p.error('--projection-ranges requires --mode hybrid-codesign')
+        p.error('--projection-ranges requires a co-design or v37 mode')
     try:
         verify_model(a,folder)
     except (OSError, ValueError) as exc:
